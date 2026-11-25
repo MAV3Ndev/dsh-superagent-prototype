@@ -42,21 +42,29 @@ import type { SourceKind } from './kind.ts'
 export const SOURCE = 'sentry'
 
 /**
- * Records the Sentry Issues already mirrored, and the position of the last poll.
+ * Records the Sentry Issues already mirrored, and the position of each project's last
+ * poll.
  *
  * `mirrored` is written before the GitHub call so an Issue is never mirrored twice,
- * even if the caller dies between the two writes. `cursor` holds the newest
- * `lastSeen` we observed, which bounds the API query to recent Issues without
+ * even if the caller dies between the two writes. A cursor holds the newest `lastSeen`
+ * observed in one project, which bounds the API query to recent Issues without
  * paginating the whole project on every poll.
+ *
+ * The cursor is **per project**, because projects are tracked together but move
+ * independently: one cursor shared across them would let a busy project advance past a
+ * quiet project's backlog and drop it silently. `legacyCursor` is the single-project
+ * key written before the Source accepted a list; it seeds a project that has no cursor
+ * of its own yet, so upgrading does not re-read a project from the beginning.
  */
 const mirrored = family<{ number?: number; at: string }, [issue: string]>('sentry-mirrored:')
-const cursor = record<string>('sentry-cursor')
+const cursorOf = family<string, [project: string]>('sentry-cursor:')
+const legacyCursor = record<string>('sentry-cursor')
 
 const ConfigSchema = z.object({
   /** Sentry organization slug. */
   organization: z.string().regex(/^[a-z0-9._-]+$/i).default(''),
-  /** Sentry project slug. */
-  project: z.string().regex(/^[a-z0-9._-]+$/i).default(''),
+  /** Sentry project slugs, comma-separated; each is polled with its own read position. */
+  project: z.string().regex(/^[a-z0-9._,-]*$/i).default(''),
   /** Name of the environment variable holding the Sentry auth token. */
   tokenEnv: z.string().regex(/^[A-Z][A-Z0-9_]*$/).default('SENTRY_AUTH_TOKEN'),
   /** Mirror an Issue with at least this many affected users; 1 disables the check. */
@@ -111,6 +119,18 @@ type SentryIssue = z.infer<typeof IssueSchema>
 function text(config: Record<string, unknown>, key: string, fallback: string): string {
   const value = config[key]
   return typeof value === 'string' ? value : fallback
+}
+
+/**
+ * The project slugs to poll, in configuration order, without blanks or repeats.
+ *
+ * A Source kind is registered once, so one instance is the only way to poll several
+ * projects: the registry builds instances per registered kind, and a second settings
+ * entry for the same kind is shown as an uninstalled orphan that never runs. Tracking
+ * projects together here is therefore the whole mechanism, not a convenience.
+ */
+export function projectsOf(config: Pick<SentryConfig, 'project'>): string[] {
+  return [...new Set(config.project.split(',').map(value => value.trim()).filter(Boolean))]
 }
 
 /** True when the deployment knows which repository to mirror into. */
@@ -198,8 +218,8 @@ export const sentryKind: SourceKind<SentryConfig> = {
   kind: SOURCE,
   title: { zh: 'Sentry', en: 'Sentry' },
   description: {
-    zh: '轮询一个 Sentry 项目，把新的 Issue 镜像成仓库里的 GitHub Issue，由 GitHub 来源与策略接管。',
-    en: 'Polls a Sentry project and mirrors new Issues into GitHub Issues in the repository, which the GitHub Source and Policy then take over.',
+    zh: '轮询一个或多个 Sentry 项目，把新的 Issue 镜像成仓库里的 GitHub Issue，由 GitHub 来源与策略接管。',
+    en: 'Polls one or more Sentry projects and mirrors new Issues into GitHub Issues in the repository, which the GitHub Source and Policy then take over.',
   },
   schema: ConfigSchema,
   health: ['sentry'],
@@ -217,11 +237,11 @@ export const sentryKind: SourceKind<SentryConfig> = {
     {
       key: 'project',
       type: 'text',
-      pattern: '[A-Za-z0-9._\\-]+',
-      label: { zh: 'Sentry 项目 slug', en: 'Sentry project slug' },
+      pattern: '[A-Za-z0-9._,-]+',
+      label: { zh: 'Sentry 项目 slug（可多个）', en: 'Sentry project slugs' },
       hint: {
-        zh: '项目设置里的 slug，例如 oasisfit-web（不是显示名）。',
-        en: 'The slug from project settings, such as oasisfit-web — not the display name.',
+        zh: '逗号分隔，例如 oasifit-core,oasisfit-queue。每个项目各自记录读取位置；一个项目轮询失败不影响其他项目。',
+        en: 'Comma-separated, such as oasisfit-core,oasisfit-queue. Each project keeps its own read position, and one project failing does not stop the others.',
       },
     },
     {
@@ -359,7 +379,11 @@ async function watch(ctx: SourceContext, resolve: CredentialResolver, signal: Ab
     try {
       if (config) {
         await pollRound(ctx, config, resolve, signal)
-        ctx.report('sentry', { state: 'ready', detail: 'polling' })
+        const projects = projectsOf(config)
+        ctx.report('sentry', {
+          state: 'ready',
+          detail: projects.length > 1 ? `polling ${projects.length} projects` : 'polling',
+        })
       } else ctx.report('sentry', health('paused', 'sourceOff'))
       failures = 0
     } catch (error) {
@@ -409,24 +433,25 @@ export function credentialResolver(credentials: unknown): CredentialResolver {
 }
 
 /** Builds the list URL. `lastSeen` is bounded by the cursor so each poll reads only recent Issues. */
-export function issuesUrl(config: SentryConfig, since: string | undefined): string {
+export function issuesUrl(config: SentryConfig, project: string, since: string | undefined): string {
   const query = ['is:unresolved', '!tags[handled]:true', config.query.trim()].filter(Boolean).join(' ')
   const params = new URLSearchParams({ query, sort: 'date', limit: '25' })
   // Sentry accepts a `lastSeen` range as part of the query string; keeping it here
   // means the same filter is visible in the panel and in the request.
   if (since) params.set('query', `${query} lastSeen:>${since}`)
-  return `https://sentry.io/api/0/projects/${encodeURIComponent(config.organization)}/${encodeURIComponent(config.project)}/issues/?${params}`
+  return `https://sentry.io/api/0/projects/${encodeURIComponent(config.organization)}/${encodeURIComponent(project)}/issues/?${params}`
 }
 
 /** Reads recent Sentry Issues; parsing skips entries that do not match the shape. */
 export async function fetchIssues(
   config: SentryConfig,
+  project: string,
   token: string,
   since: string | undefined,
   signal: AbortSignal,
   fetchImpl: typeof fetch = fetch,
 ): Promise<SentryIssue[]> {
-  const response = await fetchImpl(issuesUrl(config, since), {
+  const response = await fetchImpl(issuesUrl(config, project, since), {
     headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
     signal,
   })
@@ -444,27 +469,63 @@ export async function fetchIssues(
   return issues
 }
 
-/** Mirrors each admitted, not-yet-mirrored Issue, at most `maxPerPoll` of them. */
-async function pollRound(
+/**
+ * Polls every configured project, one after another.
+ *
+ * A project that fails is collected rather than thrown immediately, so one project's
+ * outage cannot stall the others, and the round still reports the failure once — which
+ * is what `failuresBeforeError` counts. Sequential rather than concurrent: the volume
+ * is a handful of requests per minute and a burst buys nothing.
+ */
+export async function pollRound(
   ctx: SourceContext,
   config: SentryConfig,
   resolve: CredentialResolver,
   signal: AbortSignal,
-): Promise<void> {
-  if (!config.organization || !config.project) return
+): Promise<void> {  const projects = projectsOf(config)
+  if (!config.organization || projects.length === 0) return
   if (!hasRepository(ctx)) return
-  const since = ctx.state.get(cursor)
   const token = await resolveToken(config, resolve)
-  const issues = await fetchIssues(config, token, since, signal)
-  if (issues.length === 0) return
-  const newest = issues.reduce((latest, issue) => {
-    const at = issue.lastSeen ?? ''
-    return at > latest ? at : latest
-  }, since ?? '')
-  let opened = 0
-  for (const issue of issues) {
+  const failed: string[] = []
+  for (const project of projects) {
     if (signal.aborted) return
+    try {
+      await pollProject(ctx, config, project, token, signal)
+    } catch (error) {
+      if (signal.aborted) return
+      failed.push(`${project}: ${String(error)}`)
+    }
+  }
+  if (failed.length) throw new Error(failed.join('; '))
+}
+
+/** Mirrors each admitted, not-yet-mirrored Issue of one project, at most `maxPerPoll` of them. */
+async function pollProject(
+  ctx: SourceContext,
+  config: SentryConfig,
+  project: string,
+  token: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const since = ctx.state.get(cursorOf(project)) ?? ctx.state.get(legacyCursor)
+  const issues = await fetchIssues(config, project, token, since, signal)
+  if (issues.length === 0) return
+  // Oldest first. The cursor is a `lastSeen` lower bound, so draining a backlog has to
+  // walk it forward: taking the newest first would leave the older Issues below the new
+  // cursor, where no later poll can reach them. Sentry answers newest-first, so the
+  // order is reversed here rather than requested.
+  const ordered = [...issues].sort((a, b) => (a.lastSeen ?? '').localeCompare(b.lastSeen ?? ''))
+  const newest = ordered[ordered.length - 1]?.lastSeen ?? ''
+  let opened = 0
+  let considered = 0
+  for (let index = 0; index < ordered.length; index += 1) {
+    if (signal.aborted) return
+    // The cap is per project and stops the round early rather than the project. Items
+    // this loop never reaches keep no record, so the read position must not move past
+    // them: they are read again next round instead of being skipped.
     if (opened >= config.maxPerPoll) break
+    const issue = ordered[index]!
+    considered = index + 1
     const key = mirrored(issue.id)
     if (ctx.state.get(key)) continue
     if (!admit(issue, config)) {
@@ -484,5 +545,12 @@ async function pollRound(
     if (typeof created.number === 'number') ctx.state.set(key, { number: created.number, at: new Date().toISOString() })
     opened += 1
   }
-  if (newest) ctx.state.set(cursor, newest)
+  // The cursor moves to the last Issue this round considered — with the ascending order
+  // above, that is the newest one actually handled, so a capped round leaves the rest
+  // to be read again rather than skipped. A round that considered everything advances to
+  // the newest seen, which also stops an all-filtered project from re-reading the same
+  // page forever.
+  const reached = considered >= ordered.length
+  const last = reached ? newest : ordered[considered - 1]?.lastSeen ?? ''
+  if (last) ctx.state.set(cursorOf(project), last)
 }

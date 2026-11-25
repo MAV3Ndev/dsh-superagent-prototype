@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
-  admit, credentialResolver, fetchIssues, issueBody, issuesUrl, pollFailure, resolveToken, sentryKind,
+  admit, credentialResolver, fetchIssues, issueBody, issuesUrl, pollFailure, pollRound, projectsOf, resolveToken, sentryKind,
   type SentryConfig,
 } from '../src/sources/sentry.ts'
 
@@ -21,13 +21,31 @@ const raw = (overrides: Record<string, unknown> = {}) => ({
 /** Feeds raw entries through the Source's own fetch so the schema is exercised, not bypassed. */
 const parse = async (entries: unknown[], overrides: Partial<SentryConfig> = {}) => {
   const response = { ok: true, json: async () => entries, text: async () => '' } as unknown as Response
-  return fetchIssues(config(overrides), 't', undefined, new AbortController().signal, async () => response)
+  return fetchIssues(config(overrides), 'web', 't', undefined, new AbortController().signal, async () => response)
 }
 
 /** One parsed Issue, for the helpers that take the normalized shape. */
 const one = async (overrides: Record<string, unknown> = {}) => (await parse([raw(overrides)]))[0]!
 
 describe('sentry source: configuration', () => {
+  it('splits the project list, dropping blanks and repeats', () => {
+    // A Source kind is registered once, so several projects can only be tracked through
+    // this one field; the registry shows a second settings entry as an uninstalled orphan.
+    expect(projectsOf({ project: 'core, queue ,, api,core' })).toEqual(['core', 'queue', 'api'])
+    expect(projectsOf({ project: '' })).toEqual([])
+    expect(projectsOf({ project: '   ' })).toEqual([])
+    expect(projectsOf({ project: 'only' })).toEqual(['only'])
+    // The schema must accept the commas the field now expects.
+    expect(config({ project: 'a,b' }).project).toBe('a,b')
+  })
+
+  it('asks each project its own URL', () => {
+    const first = new URL(issuesUrl(config(), 'core', undefined))
+    const second = new URL(issuesUrl(config(), 'queue', undefined))
+    expect(first.pathname).toBe('/api/0/projects/acme/core/issues/')
+    expect(second.pathname).toBe('/api/0/projects/acme/queue/issues/')
+  })
+
   it('stores the token variable name rather than a token', () => {
     // A token in settings would be persisted in the state database and shown in the
     // panel. The schema holds only the variable name; the resolver reads the value.
@@ -144,7 +162,7 @@ describe('sentry source: admission', () => {
 
 describe('sentry source: the request it makes', () => {
   it('asks only for unresolved, unhandled issues, bounded by the cursor', () => {
-    const url = new URL(issuesUrl(config(), '2026-01-02T00:00:00Z'))
+    const url = new URL(issuesUrl(config(), 'web', '2026-01-02T00:00:00Z'))
     // The filter belongs in the query so the same expression is visible in the panel.
     expect(url.searchParams.get('query')).toContain('is:unresolved')
     expect(url.searchParams.get('query')).toContain('!tags[handled]:true')
@@ -153,18 +171,18 @@ describe('sentry source: the request it makes', () => {
   })
 
   it('omits the cursor on the first poll', () => {
-    expect(new URL(issuesUrl(config(), undefined)).searchParams.get('query')).not.toContain('lastSeen')
+    expect(new URL(issuesUrl(config(), 'web', undefined)).searchParams.get('query')).not.toContain('lastSeen')
   })
 
   it('reports an HTTP failure rather than returning no issues', async () => {
     const response = { ok: false, status: 403, text: async () => 'nope' } as unknown as Response
-    await expect(fetchIssues(config(), 't', undefined, new AbortController().signal, async () => response))
+    await expect(fetchIssues(config(), 'web', 't', undefined, new AbortController().signal, async () => response))
       .rejects.toThrow(/403/)
   })
 
   it('sends the token as a bearer credential and never in the URL', async () => {
     const token = 'sntrys_DISTINCTIVE_VALUE'
-    const url = issuesUrl(config(), undefined)
+    const url = issuesUrl(config(), 'web', undefined)
     // A secret in a query string ends up in access logs and proxy history.
     expect(url).not.toContain(token)
     const seen: Record<string, string> = {}
@@ -172,7 +190,7 @@ describe('sentry source: the request it makes', () => {
       Object.assign(seen, init.headers as Record<string, string>)
       return { ok: true, json: async () => [], text: async () => '' } as unknown as Response
     }) as unknown as typeof fetch
-    await fetchIssues(config(), token, undefined, new AbortController().signal, spy)
+    await fetchIssues(config(), 'web', token, undefined, new AbortController().signal, spy)
     expect(seen['authorization']).toBe(`Bearer ${token}`)
   })
 
@@ -181,6 +199,116 @@ describe('sentry source: the request it makes', () => {
     const parsed = await parse([{ nonsense: true }, raw()])
     expect(parsed).toHaveLength(1)
     expect(parsed[0]!.id).toBe('1001')
+  })
+})
+
+describe('sentry source: several projects at once', () => {
+  /** A SourceContext over an in-memory state map, with GitHub and Sentry both stubbed. */
+  function harness(answers: Record<string, unknown[]>, state = new Map<string, unknown>()) {
+    const gh: string[] = []
+    const ctx = {
+      state: {
+        get: (key: string) => state.get(key),
+        set: (key: string, value: unknown) => { if (value === undefined) state.delete(key); else state.set(key, value) },
+      },
+      commands: {
+        repository: 'acme/widgets',
+        withSignal: () => ({ gh: async (args: string[]) => { gh.push(args.join(' ')); return { number: gh.length } } }),
+      },
+    } as never
+    const asked: string[] = []
+    const urls: string[] = []
+    vi.stubGlobal('fetch', async (input: unknown) => {
+      const url = new URL(String(input))
+      urls.push(url.href)
+      asked.push(url.pathname.split('/')[5]!)
+      const body = answers[url.pathname.split('/')[5]!]
+      // An unknown project stands in for an outage: the endpoint answers, badly.
+      if (!body) return { ok: false, status: 500, text: async () => 'down' } as unknown as Response
+      return { ok: true, json: async () => body, text: async () => '' } as unknown as Response
+    })
+    return { ctx, gh, asked, urls, state }
+  }
+  const token = fromRecord({ SENTRY_AUTH_TOKEN: 't' })
+  const signal = () => new AbortController().signal
+  const issue = (id: string, lastSeen: string, title = `Error ${id}`) => raw({ id, lastSeen, title, userCount: 9, count: '50' })
+
+  it('polls every configured project in one round, each through its own URL', async () => {
+    const { ctx, gh, asked, urls } = harness({
+      core: [issue('1', '2026-01-01T00:00:00Z')],
+      queue: [issue('2', '2026-01-01T00:00:00Z')],
+    })
+    await pollRound(ctx, config({ project: 'core,queue' }), token, signal())
+    expect(asked).toEqual(['core', 'queue'])
+    expect(urls.map(href => new URL(href).pathname)).toEqual([
+      '/api/0/projects/acme/core/issues/',
+      '/api/0/projects/acme/queue/issues/',
+    ])
+    expect(gh).toHaveLength(2)
+    vi.unstubAllGlobals()
+  })
+
+  it('keeps a read position per project rather than one shared cursor', async () => {
+    // A shared cursor lets a busy project advance past a quiet project's backlog, which
+    // is how the queue project's older Issues were lost before this.
+    const { ctx, state } = harness({
+      core: [issue('1', '2026-01-05T00:00:00Z')],
+      queue: [issue('2', '2026-01-02T00:00:00Z')],
+    })
+    await pollRound(ctx, config({ project: 'core,queue' }), token, signal())
+    expect(state.get('sentry-cursor:core')).toBe('2026-01-05T00:00:00Z')
+    expect(state.get('sentry-cursor:queue')).toBe('2026-01-02T00:00:00Z')
+    vi.unstubAllGlobals()
+  })
+
+  it('reads each project back from its own position on the next round', async () => {
+    // The write side alone does not prove this: only a second round shows that the read
+    // uses the project's own position. A shared cursor would let the busier project's
+    // position hide the other's backlog.
+    const { ctx, urls } = harness({
+      core: [issue('1', '2026-01-05T00:00:00Z')],
+      queue: [issue('2', '2026-01-02T00:00:00Z')],
+    })
+    const round = () => pollRound(ctx, config({ project: 'core,queue' }), token, signal())
+    await round()
+    urls.length = 0
+    await round()
+    const query = (project: string) => new URL(urls.find(href => href.includes(`/${project}/issues/`))!).searchParams.get('query')!
+    expect(query('core')).toContain('lastSeen:>2026-01-05T00:00:00Z')
+    expect(query('queue')).toContain('lastSeen:>2026-01-02T00:00:00Z')
+    vi.unstubAllGlobals()
+  })
+
+  it('seeds a project from the single-project cursor written before the list existed', async () => {
+    const state = new Map<string, unknown>([['sentry-cursor', '2026-01-03T00:00:00Z']])
+    const { ctx, urls } = harness({ core: [] }, state)
+    await pollRound(ctx, config({ project: 'core' }), token, signal())
+    // Without the fallback an upgrade would re-read the project from the beginning.
+    expect(new URL(urls[0]!).searchParams.get('query')).toContain('lastSeen:>2026-01-03T00:00:00Z')
+    vi.unstubAllGlobals()
+  })
+
+  it('mirrors the other projects when one of them fails, and still reports the failure', async () => {
+    const { ctx, gh } = harness({ core: [issue('1', '2026-01-01T00:00:00Z')] })
+    // `queue` is absent from the answers, so its endpoint answers 500.
+    await expect(pollRound(ctx, config({ project: 'core,queue' }), token, signal())).rejects.toThrow(/queue/)
+    expect(gh).toHaveLength(1)
+    vi.unstubAllGlobals()
+  })
+
+  it('defers the Issues a capped round did not reach instead of skipping them', async () => {
+    // Oldest first, and the cursor moves only to the newest Issue actually handled: the
+    // deferred one stays above it, so the next round reads it rather than losing it.
+    const { ctx, gh, state } = harness({
+      core: [issue('new', '2026-01-03T00:00:00Z'), issue('old', '2026-01-01T00:00:00Z')],
+    })
+    await pollRound(ctx, config({ project: 'core', maxPerPoll: 1 }), token, signal())
+    expect(gh).toHaveLength(1)
+    // The oldest was handled, so the cursor sits at it and the newer one is still ahead.
+    expect(state.get('sentry-cursor:core')).toBe('2026-01-01T00:00:00Z')
+    expect(state.get('sentry-mirrored:old')).toMatchObject({ number: 1 })
+    expect(state.get('sentry-mirrored:new')).toBeUndefined()
+    vi.unstubAllGlobals()
   })
 })
 
