@@ -53,6 +53,16 @@ export function transient(error: unknown): boolean {
   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
   return PASSING.test(text)
 }
+/**
+ * True when an error means the model itself could not answer: an empty completion, or a
+ * provider request it refused outright. Another model can survive these; repeating the
+ * same one cannot, which is why `transient` retries do not help.
+ */
+const MODEL_FAILURE = /LlmError|Provider request failed|completed response with no content/i
+export function modelFailed(error: unknown): boolean {
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error)
+  return MODEL_FAILURE.test(text)
+}
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
 /** Host dependencies used by `DshExecutor`. */
@@ -70,7 +80,7 @@ export interface ExecutorHost {
   readonly machine: Pick<Machine, 'stateDir'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds' | 'switchModel'>
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
@@ -209,6 +219,8 @@ export class DshExecutor implements Executor {
   private readonly slots: WorkerSlots
   /** Transient failure counts tried so far: keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for launches. */
   private readonly transient = new Map<string, number>()
+  /** Assignment IDs that already moved to the fallback model, so it is tried once each. */
+  private readonly fellBack = new Set<string>()
   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
   private readonly resuming = new Set<string>()
   /**
@@ -507,6 +519,9 @@ export class DshExecutor implements Executor {
       const assignment = ticket && runningAssignment(ticket)
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
+      // A model that cannot answer is worth one try on the configured fallback before a
+      // person is asked; the transient retries above would only repeat the same model.
+      if (this.fallback(ticket, assignment, error)) return
       void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
     }))
   }
@@ -556,6 +571,33 @@ export class DshExecutor implements Executor {
     const tries = this.transient.get(assignmentId)!
     const text = `Your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`
     this.resuming.add(assignmentId)
+    this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1),
+      () => this.resumeTurn(ticketId, assignmentId, `retry:${assignmentId}:${tries}`, text))
+  }
+  /**
+   * Retries the turn on the configured fallback model when the model itself could not
+   * answer, once per assignment. Returns whether it took over from the failure path.
+   *
+   * The transient retries above repeat the same model, so a provider that answers badly
+   * for one model only cannot recover there; this is the step that changes the model
+   * instead of the timing.
+   */
+  private fallback(ticket: Ticket, assignment: Assignment, error: unknown): boolean {
+    const fallback = this.host.store.settings().executor.fallbackModel
+    if (!fallback || !modelFailed(error) || this.fellBack.has(assignment.id)) return false
+    this.fellBack.add(assignment.id)
+    const text = `Your last turn failed because the model could not answer (${String(error).slice(0, 200)}). `
+      + `You are now running on ${fallback.provider}/${fallback.model}. Continue the assignment where it stopped.`
+    this.resuming.add(assignment.id)
+    // Immediately: the backoff above exists so a flaky network can clear, which does not
+    // apply to changing the model that answered badly.
+    this.resumeTurn(ticket.id, assignment.id, `fallback:${assignment.id}`, text,
+      () => this.host.sessions.switchModel(workerSessionId(ticket.id), fallback))
+    return true
+  }
+  /** Wakes a worker's turn with `text`, once a slot is free and processing is not paused, running `before` first. */
+  private resumeTurn(ticketId: string, assignmentId: string, requestId: string, text: string,
+    before?: () => Promise<void>): void {
     const go = () => {
       if (this.host.closing()) return
       const ticket = this.host.store.tickets.get(ticketId)
@@ -568,11 +610,12 @@ export class DshExecutor implements Executor {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
-      const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue')
+      const sent = (before?.() ?? Promise.resolve())
+        .then(() => this.host.sessions.prompt(sessionId, requestId, text, 'queue'))
       void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
         .catch(failure => { this.failed(ticketId, String(failure)) }))
     }
-    this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
+    go()
   }
   /** Schedules `then` to run after `ms` milliseconds unless `dispose()` is called first. */
   private after(ms: number, then: () => void): void {
@@ -602,8 +645,10 @@ export class DshExecutor implements Executor {
     await agent.whenIdle()
     // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
     if (this.resuming.has(idle.id) || agent.status !== 'idle') return
-    // A turn that ended as turns do starts the count of passing failures again.
+    // A turn that ended as turns do starts the count of passing failures again, and lets a
+    // later failure try the fallback model afresh.
     this.transient.delete(idle.id)
+    this.fellBack.delete(idle.id)
     // The ticket while the Assignment that went idle runs it.
     const live = () => {
       const stored = this.host.store.tickets.get(ticket.id)

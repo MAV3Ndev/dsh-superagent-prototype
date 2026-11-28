@@ -1484,6 +1484,48 @@ it('relays the status-request hint when a worker\'s turn ends with no text and n
     summary: expect.stringContaining('orchestrator_ticket_request_status') })
 })
 
+it('retries the turn on the fallback model when the model cannot answer, keeping the ticket open', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor,
+    fallbackModel: { provider: 'p', model: 'm' } } })
+  const sent = () => deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId)
+  const before = sent().length
+  // An empty completion is not a passing failure: repeating the same model cannot help.
+  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/error', { agent: agents.get(sessionId), turn: 1, step: 1,
+    error: new Error('LlmError: model "x" returned a completed response with no content') } as never)
+  await vi.waitFor(() => expect(sent().length).toBeGreaterThan(before))
+  // The session was moved to the fallback before the turn was resumed.
+  expect((agents.get(sessionId) as unknown as { session: { snapshotEvents(): { type: string; data: unknown }[] } })
+    .session.snapshotEvents()).toContainEqual({ type: 'model/selection', data: { provider: 'p', model: 'm' } })
+  expect(sent().at(-1)!.text).toContain('p/m')
+  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toBeUndefined()
+})
+
+it('fails the ticket when the fallback model cannot answer either', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor,
+    fallbackModel: { provider: 'p', model: 'm' } } })
+  const error = () => new Error('LlmError: Provider request failed')
+  const sent = () => deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId)
+  // The first failure moves to the fallback; the second is not retried again.
+  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/error', { agent: agents.get(sessionId), turn: 1, step: 1, error: error() } as never)
+  await vi.waitFor(() => expect(sent().length).toBeGreaterThan(0))
+  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/error', { agent: agents.get(sessionId), turn: 2, step: 1, error: error() } as never)
+  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report)
+    .toMatchObject({ state: 'failed', summary: expect.stringContaining('LlmError') }))
+})
+
+it('does not move to the fallback for an error that is not the model failing', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor,
+    fallbackModel: { provider: 'p', model: 'm' } } })
+  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/error', { agent: agents.get(sessionId), turn: 1, step: 1,
+    error: new Error('Invalid tool schema') } as never)
+  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed' }))
+  expect((agents.get(sessionId) as unknown as { session: { snapshotEvents(): { type: string }[] } })
+    .session.snapshotEvents().filter(event => event.type === 'model/selection')).toHaveLength(0)
+})
+
 it('fails a ticket at once on a worker error that is not passing, and relays it', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/error', { agent: agents.get(sessionId), turn: 1, step: 1, error: new Error('Invalid tool schema') } as never)
