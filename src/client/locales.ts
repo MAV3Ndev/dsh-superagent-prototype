@@ -337,6 +337,8 @@ const TEXT = {
   executorIntro: ['执行器执行派工：每个工单一个执行器 Session 和执行目录。', 'The Executor runs Assignments: one Executor Session and directory per Ticket.'],
   executorModel: ['执行器模型', 'Executor model'],
   executorModelHint: ['保存后用于新建的执行器 Session，已有 Session 保持原选择。留空继承 DSH 默认值。', 'Applies to new Executor Sessions; existing Sessions keep their choice. Leave empty to inherit the DSH default.'],
+  executorFallbackModel: ['回退模型', 'Fallback model'],
+  executorFallbackModelHint: ['执行器模型完全无法作答时（空响应、或提供方拒绝请求）改用它重试一次；再次失败才交给人工。留空则不回退。', 'Used for one retry when the executor model cannot answer at all — an empty completion, or a provider that refuses the request. A second failure goes to a person. Leave empty for no fallback.'],
   assignmentReportShort: ['报告：{state}', 'Report: {state}'],
   assignmentSpan: ['{from} → {to}', '{from} → {to}'],
   inputUndelivered: ['未送达', 'Undelivered'],
